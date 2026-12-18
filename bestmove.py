@@ -20,6 +20,7 @@ Pasting a whole game again from move 1 also works (it restarts automatically).
 import os
 import re
 import subprocess
+import shutil
 import sys
 import threading
 import queue
@@ -482,15 +483,54 @@ def format_score(info, white_to_move):
 
 
 def find_stockfish(arg):
-    if arg and os.path.isfile(arg):
-        return arg
+    """Find Stockfish from an explicit path, PATH, or nearby project folders."""
+    if arg:
+        candidate = os.path.expandvars(os.path.expanduser(arg.strip().strip('"')))
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
+    # Optional environment override.
+    env_path = os.environ.get("STOCKFISH_EXECUTABLE")
+    if env_path:
+        candidate = os.path.expandvars(os.path.expanduser(env_path.strip().strip('"')))
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
+    # Find an executable registered in Windows PATH.
+    for name in ("stockfish.exe", "stockfish"):
+        found = shutil.which(name)
+        if found and os.path.isfile(found):
+            return os.path.abspath(found)
+
     here = os.path.dirname(os.path.abspath(__file__))
-    for root in (here, os.getcwd()):
-        for dirpath, _, files in os.walk(root):
-            for f in files:
-                if f.lower().startswith("stockfish") and f.lower().endswith(".exe") or f == "stockfish":
-                    full = os.path.join(dirpath, f)
-                    if os.access(full, os.X_OK) or full.endswith(".exe"):
+    cwd = os.path.abspath(os.getcwd())
+
+    # Search the script folder, current folder, and a few project parents.
+    roots = []
+    for initial in (here, cwd):
+        current = initial
+        for _ in range(5):
+            if current not in roots:
+                roots.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+
+    seen = set()
+    skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d.lower() not in skip_dirs]
+            for filename in filenames:
+                lower = filename.lower()
+                if lower.startswith("stockfish") and lower.endswith(".exe"):
+                    full = os.path.abspath(os.path.join(dirpath, filename))
+                    if full not in seen:
+                        seen.add(full)
                         return full
     return None
 
@@ -617,6 +657,26 @@ def main():
         if not text:
             continue
         low = text.lower()
+
+        # Combined correction command, e.g. "undo 2 then Nf6".
+        # Undo first, rebuild the board, then process the supplied move normally.
+        combined_undo = re.match(r"^undo(?:\s+(\d+))?\s+then\s+(.+)$", text, re.I | re.S)
+        if combined_undo:
+            n = int(combined_undo.group(1) or 1)
+            if state["history"]:
+                removed = min(n, len(state["history"]))
+                for _ in range(removed):
+                    state["history"].pop()
+                rebuild()
+                b = state["board"]
+                print("  Took back %d move(s)." % removed,
+                      "White" if b.white else "Black", "to move.")
+                text = combined_undo.group(2).strip()
+                low = text.lower()
+            else:
+                print("  Nothing to undo.")
+                continue
+
         if low in ("quit", "exit", "q"):
             break
         if low == "white":
@@ -698,47 +758,22 @@ def main():
             return added
 
         hist = state["history"]
-        first_err = None
-        done = False
-        skip = False
-        # Try to continue the game; if that fails, try lining the pasted moves up
-        # with an earlier point (covers: whole game re-pasted, moves I already
-        # played pasted again, or you played something other than my suggestion).
-        for cut in range(len(hist), -1, -1):
-            b2 = Board(state["start_fen"])
-            for m in hist[:cut]:
-                b2.push(m)
-            try:
-                added = run(b2, toks)
-            except ValueError as e:
-                if first_err is None:
-                    first_err = e
-                continue
-            if cut < len(hist):
-                existing = hist[cut:cut + len(added)]
-                if added == existing:
-                    print("  Those moves are already in the game - nothing changed.")
-                    skip = True
-                    done = True
-                    break
-                extends = added[:len(hist) - cut] == hist[cut:]
-                recent = cut >= len(hist) - 2
-                if not (extends or recent or len(added) >= 4):
-                    continue          # too risky to rewrite earlier moves from a short paste
-                if not extends:
-                    print("  (updated the game from move %d with what you pasted)" % (cut // 2 + 1))
-            state["board"] = b2
-            state["history"] = hist[:cut] + added
-            done = True
-            break
-        if not done:
+        b2 = state["board"].copy()
+        try:
+            added = run(b2, toks)
+        except ValueError as e:
+            # Do not search older positions or silently rewrite game history.
+            # An invalid move leaves the current board and history untouched.
             b = state["board"]
-            print("  ", first_err, "-", "White" if b.white else "Black", "is to move.")
+            print("  ", e, "-", "White" if b.white else "Black", "is to move.")
             continue
-        if skip:
-            b = state["board"]
-            print("  Waiting for", "White" if b.white else "Black", "- type their move.")
+
+        if not added:
             continue
+
+        state["board"] = b2
+        state["history"] = hist + added
+
         for t, nm, pc in hints:
             print("  (I read '%s' as a pawn move. If it was the %s, type:  undo 2  then  %s%s)" % (t, nm, pc, t))
         after_input()
