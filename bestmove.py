@@ -338,7 +338,7 @@ class Board:
         dest_name = None
         pawn_file = None
 
-        match = re.fullmatch(r"([KQRBN])([a-h]?[1-8]?)(x?)([a-h][1-8])(?:=?([QRBN]))?", clean, re.I)
+        match = re.fullmatch(r"([KQRBN])([a-h]?[1-8]?)(x?)([a-h][1-8])(?:=?([QRBN]))?", clean)
         if match:
             piece, dis, capture, dest_name, promo = match.groups()
             piece = piece.upper()
