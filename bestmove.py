@@ -315,6 +315,80 @@ class Board:
                     pass
             raise first
 
+
+    def parse_san_candidates(self, text):
+        """Return all legal interpretations, including moves with missing piece icons."""
+        clean = text.strip().replace("0", "O").rstrip("+#!?")
+        clean = re.sub(r"e\.p\.$", "", clean).replace("\u2013", "-")
+        legal = self.legal()
+        if not clean:
+            return []
+
+        if re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", clean):
+            return [m for m in legal if self.uci(m) == clean]
+
+        if clean in ("O-O", "O-O-O"):
+            return [m for m in legal if self.sq[m[0]].upper() == "K" and abs(m[1] - m[0]) == 2
+                    and (("O-O" if m[1] > m[0] else "O-O-O") == clean)]
+
+        piece = None
+        dis = ""
+        capture = False
+        promo = None
+        dest_name = None
+        pawn_file = None
+
+        match = re.fullmatch(r"([KQRBN])([a-h]?[1-8]?)(x?)([a-h][1-8])(?:=?([QRBN]))?", clean, re.I)
+        if match:
+            piece, dis, capture, dest_name, promo = match.groups()
+            piece = piece.upper()
+            capture = bool(capture)
+            promo = promo.lower() if promo else None
+        else:
+            match = re.fullmatch(r"([a-h])x([a-h][1-8])(?:=?([QRBN]))?", clean, re.I)
+            if match:
+                pawn_file, dest_name, promo = match.groups()
+                capture = True
+                promo = promo.lower() if promo else None
+            else:
+                match = re.fullmatch(r"x([a-h][1-8])(?:=?([QRBN]))?", clean, re.I)
+                if match:
+                    dest_name, promo = match.groups()
+                    capture = True
+                    promo = promo.lower() if promo else None
+                else:
+                    match = re.fullmatch(r"([a-h][1-8])(?:=?([QRBN]))?", clean, re.I)
+                    if match:
+                        dest_name, promo = match.groups()
+                        promo = promo.lower() if promo else None
+                    else:
+                        return []
+
+        dest = self._sqi(dest_name)
+        found = []
+        for move in legal:
+            frm, to, promotion = move
+            moving_piece = self.sq[frm].upper()
+            is_capture = self.sq[to] is not None or (
+                moving_piece == "P" and frm % 8 != to % 8
+            )
+            if to != dest:
+                continue
+            if piece and moving_piece != piece:
+                continue
+            if pawn_file and (moving_piece != "P" or frm % 8 != FILES.index(pawn_file.lower())):
+                continue
+            if dis and dis not in self.name(frm):
+                continue
+            if capture and not is_capture:
+                continue
+            if promo and (promotion or "").lower() != promo:
+                continue
+            if not promo and promotion:
+                continue
+            found.append(move)
+        return found
+
     def _parse_san_core(self, text):
         clean = text.strip().replace("0", "O").rstrip("+#!?")
         clean = re.sub(r"e\.p\.$", "", clean)
@@ -403,6 +477,62 @@ def tokenize(text):
                 continue
             toks.append(t)
     return toks
+
+
+def parse_numbered_game(start_board, tokens, node_limit=20000):
+    """Resolve a full numbered game by trying legal interpretations of icon-stripped moves."""
+    expanded = []
+    for token in tokens:
+        glued = split_glued(token)
+        expanded.extend(glued if glued else [token])
+
+    solutions = []
+    visited = 0
+
+    def walk(board, index, line):
+        nonlocal visited
+        if len(solutions) >= 2:
+            return
+        visited += 1
+        if visited > node_limit:
+            return
+        if index >= len(expanded):
+            solutions.append(line[:])
+            return
+
+        for move in board.parse_san_candidates(expanded[index]):
+            next_board = board.copy()
+            next_board.push(move)
+            walk(next_board, index + 1, line + [move])
+            if len(solutions) >= 2:
+                return
+
+    walk(start_board.copy(), 0, [])
+    if not solutions:
+        if visited > node_limit:
+            raise ValueError("too many ambiguous move possibilities; paste a smaller section")
+        raise ValueError("the pasted move list does not form a fully legal game")
+    if visited > node_limit and len(solutions) == 1:
+        raise ValueError("the move list is too ambiguous to verify safely; paste a shorter section")
+
+    if len(solutions) > 1:
+        # Keep only the portion that every valid interpretation agrees on.
+        common = []
+        for moves_at_index in zip(*solutions):
+            if all(move == moves_at_index[0] for move in moves_at_index[1:]):
+                common.append(moves_at_index[0])
+            else:
+                break
+        board = start_board.copy()
+        for move in common:
+            board.push(move)
+        ambiguous_token = expanded[len(common)] if len(common) < len(expanded) else "?"
+        options = [board.san(move) for move in board.parse_san_candidates(ambiguous_token)]
+        detail = "move '%s' is ambiguous (%s)" % (ambiguous_token, ", ".join(options))
+        return common, detail
+
+    return solutions[0], None
+
 
 class Engine:
     def __init__(self, path):
@@ -723,6 +853,25 @@ def main():
 
         toks = tokenize(text)
         if not toks:
+            continue
+
+        # A complete PGN-style paste beginning at move 1 is replayed from
+        # the initial position. Lookahead can resolve missing piece icons.
+        is_full_game_paste = bool(re.match(r"^\s*1\s*\.", text))
+        if is_full_game_paste:
+            try:
+                replayed, ambiguity = parse_numbered_game(Board(START_FEN), toks)
+            except ValueError as e:
+                print("  Could not read full game:", e)
+                continue
+            state["start_fen"] = START_FEN
+            state["history"] = replayed
+            rebuild()
+            print("  Read %d move(s) from the pasted game." % len(replayed))
+            if ambiguity:
+                print("  Stopped safely: %s. Type the full move (for example, Bf6) to continue." % ambiguity)
+                continue
+            after_input()
             continue
 
         hints = []
