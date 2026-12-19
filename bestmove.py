@@ -12,6 +12,7 @@ It asks if you are White or Black. Then you only type your OPPONENT's moves;
 it works out and prints YOUR move each time.
 
 Commands:  new   = start a fresh game
+           me <move> = you played a different move than the engine's; replaces it
            undo  = take back the last move
            fen <fen> = start from a position
            quit  = exit
@@ -24,6 +25,7 @@ import shutil
 import sys
 import threading
 import queue
+import random
 
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 FILES = "abcdefgh"
@@ -298,7 +300,38 @@ class Board:
             s += " (promotes to %s)" % names[promo.upper()].lower()
         return s
 
+    def _exact_san(self, text):
+        """Only an exact SAN/UCI match, no guessing. None if not found."""
+        clean = text.strip().replace("0", "O").rstrip("+#!?").replace("\u2013", "-")
+        clean = re.sub(r"e\.p\.$", "", clean)
+        if not clean:
+            return None
+        legal = self.legal()
+        if re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", clean):
+            for m in legal:
+                if self.uci(m) == clean:
+                    return m
+        want = clean.replace("=", "")
+        for m in legal:
+            if self.san(m).rstrip("+#").replace("=", "") == want:
+                return m
+        return None
+
     def parse_san(self, text):
+        # 1) exact move as typed, 2) lowercase piece letter fixed (bc6 -> Bc6,
+        # nf3 -> Nf3), 3) only then the loose guessing.
+        m = self._exact_san(text)
+        if m:
+            return m
+        t = text.strip()
+        if re.fullmatch(r"[nrqkb][a-h]?[1-8]?x?[a-h][1-8]", t):
+            m = self._exact_san(t[0].upper() + t[1:])
+            if m:
+                return m
+        if t.lower() in ("o-o", "o-o-o", "0-0", "0-0-0"):
+            m = self._exact_san(t.upper().replace("0", "O"))
+            if m:
+                return m
         try:
             return self._parse_san_core(text)
         except ValueError as first:
@@ -438,6 +471,32 @@ class Board:
 SAN_PIECE = r"(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h](?:x[a-h])?[1-8](?:=[QRBN])?)[+#]?"
 
 
+def ambiguous_moves(board, tok):
+    """If a token written WITHOUT a piece letter could be a pawn move AND a piece move
+    (e.g. 'f3' = pawn f3 or Nf3, 'bxc7' = pawn or Bxc7), return all those legal moves.
+    Otherwise return []. The program must never silently pick one of them."""
+    t = tok.strip().rstrip("+#!?")
+    legal = board.legal()
+    pawn, other = [], []
+    if re.fullmatch(r"[a-h][1-8]", t):
+        dest = board._sqi(t)
+        for m in legal:
+            if m[1] != dest or board.sq[dest] is not None:
+                continue
+            (pawn if board.sq[m[0]].upper() == "P" else other).append(m)
+    elif re.fullmatch(r"b[x][a-h][1-8]", t):
+        dest = board._sqi(t[2:])
+        for m in legal:
+            if m[1] != dest:
+                continue
+            pc = board.sq[m[0]].upper()
+            if pc == "P" and board.name(m[0])[0] == "b":
+                pawn.append(m)
+            elif pc == "B":
+                other.append(m)
+    return pawn + other if (pawn and other) else []
+
+
 def split_glued(tok):
     """'d4d5' -> ['d4','d5'], 'Nf3Nc6' -> ['Nf3','Nc6']. None if not glued moves."""
     if re.fullmatch(SAN_PIECE, tok):
@@ -486,6 +545,25 @@ def parse_numbered_game(start_board, tokens, node_limit=20000):
     solutions = []
     visited = 0
 
+    # If the paste has normal piece letters (Nf3, Bc4...), the icons were NOT
+    # stripped, so a bare 'd3' means the pawn. Try that exact reading first and
+    # only fall back to the loose "missing icon" reading if it fails.
+    icons_present = any(re.match(r"[KQRBN][a-h1-8x]", t) or t.startswith("O-O") for t in expanded)
+
+    def strict_candidates(board, token):
+        want = token.strip().replace("0", "O").rstrip("+#!?").replace("=", "")
+        if re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", want):
+            return [m for m in board.legal() if board.uci(m) == want]
+        return [m for m in board.legal()
+                if board.san(m).rstrip("+#").replace("=", "") == want]
+
+    strict_mode = [icons_present]
+
+    def step_candidates(board, token):
+        if strict_mode[0]:
+            return strict_candidates(board, token)
+        return board.parse_san_candidates(token)
+
     def walk(board, index, line):
         nonlocal visited
         if len(solutions) >= 2:
@@ -497,7 +575,7 @@ def parse_numbered_game(start_board, tokens, node_limit=20000):
             solutions.append(line[:])
             return
 
-        for move in board.parse_san_candidates(expanded[index]):
+        for move in step_candidates(board, expanded[index]):
             next_board = board.copy()
             next_board.push(move)
             walk(next_board, index + 1, line + [move])
@@ -505,6 +583,10 @@ def parse_numbered_game(start_board, tokens, node_limit=20000):
                 return
 
     walk(start_board.copy(), 0, [])
+    if not solutions and strict_mode[0]:
+        strict_mode[0] = False        # fall back to the loose reading
+        visited = 0
+        walk(start_board.copy(), 0, [])
     if not solutions:
         if visited > node_limit:
             raise ValueError("too many ambiguous move possibilities; paste a smaller section")
@@ -588,6 +670,9 @@ class Engine:
                 m = re.search(r"multipv (\d+)", line)
                 k = int(m.group(1)) if m else 1
                 infos[k] = line
+                pvm = re.search(r" pv (.*)$", line)
+                if k == 1 and pvm and len(pvm.group(1).split()) >= 2:
+                    infos["pv2"] = line          # latest line with a 2+ move line (for prediction)
             if line.startswith("bestmove"):
                 return line.split()[1], infos
 
@@ -597,6 +682,71 @@ class Engine:
             self.p.wait(timeout=2)
         except Exception:
             self.p.kill()
+
+
+def pick_aggressive(board, best, infos, margin=60):
+    """Among the engine's top lines that are within `margin` centipawns of the best one,
+    prefer the most attacking move (checks, then captures). Never gives up a forced mate."""
+    cands = []
+    for k in range(1, 5):
+        info = infos.get(k)
+        if not info:
+            continue
+        sc = re.search(r"score (cp|mate) (-?\d+)", info)
+        pv = re.search(r" pv (\S+)", info)
+        if not sc or not pv:
+            continue
+        if sc.group(1) == "mate":
+            if int(sc.group(2)) > 0:
+                if k == 1:
+                    return best, 1          # we have a forced mate: just play it
+                cands.append((k, 100000 - int(sc.group(2)), pv.group(1)))
+            continue
+        cands.append((k, int(sc.group(2)), pv.group(1)))
+    if not cands or cands[0][0] != 1:
+        return best, 1
+    top = cands[0][1]
+    legal = {board.uci(m): m for m in board.legal()}
+    chosen, chosen_val = (best, 1), None
+    for k, cp, uci in cands:
+        m = legal.get(uci)
+        if m is None or top - cp > margin:
+            continue
+        gives_check = False
+        nb = board.copy()
+        nb.push(m)
+        try:
+            gives_check = nb.in_check()
+        except Exception:
+            pass
+        is_capture = board.sq[m[1]] is not None or (board.sq[m[0]].upper() == "P" and m[0] % 8 != m[1] % 8)
+        val = (cp - top) / 10.0 + (4 if gives_check else 0) + (3 if is_capture else 0)
+        if chosen_val is None or val > chosen_val:
+            chosen, chosen_val = (uci, k), val
+    return chosen
+
+
+def pick_mistake(board, best, infos, lo=40, hi=400):
+    """Pick one of the engine's other top lines that is a bit worse than the best
+    (loses between lo and hi centipawns). Returns (uci, k, loss_cp) or None."""
+    lines = []
+    for k in range(1, 5):
+        info = infos.get(k)
+        sc = re.search(r"score (cp|mate) (-?\d+)", info or "")
+        pv = re.search(r" pv (\S+)", info or "")
+        if not sc or not pv:
+            continue
+        lines.append((k, sc.group(1), int(sc.group(2)), pv.group(1)))
+    if not lines or lines[0][0] != 1 or lines[0][1] == "mate":
+        return None                     # never throw away a forced mate
+    top = lines[0][2]
+    legal = {board.uci(m) for m in board.legal()}
+    ok = [(k, u, top - cp) for k, kind, cp, u in lines[1:]
+          if kind == "cp" and u in legal and lo <= top - cp <= hi]
+    if not ok:
+        return None
+    k, u, loss = random.choice(ok)
+    return u, k, loss
 
 
 def format_score(info, white_to_move):
@@ -673,7 +823,7 @@ def _stdin_reader():
         _lines.put(line.rstrip("\r\n"))
 
 
-def read_block(quiet=0.35):
+def read_block(quiet=0.35, paste_quiet=2.0):
     """One move typed, or many lines pasted at once: everything that arrives
     within a fraction of a second is treated as ONE input."""
     print("> ", end="", flush=True)
@@ -681,9 +831,14 @@ def read_block(quiet=0.35):
     if first is None:
         return None
     lines = [first]
+    # A typed move is quick. Anything that looks like numbered game text
+    # ("1. e4 e5", "8. Be3") gets a longer wait so a slow paste is not cut off.
+    wait = quiet
+    if re.search(r"(?<![A-Za-z0-9])\d+\s*\.", first):
+        wait = paste_quiet
     while True:
         try:
-            line = _lines.get(timeout=quiet)
+            line = _lines.get(timeout=wait)
         except queue.Empty:
             break
         if line is None:
@@ -711,9 +866,70 @@ def main():
             eng.set_option(name, value)
         except Exception:
             pass
+    try:
+        eng.set_option("MultiPV", 4)
+    except Exception:
+        pass
     print("Settings: max strength, %d threads, 1024 MB hash, 1s per move. Type fast (0.5s) for quicker or deep (10s) for stronger" % cores)
 
     state = {"movetime": 1000, "start_fen": START_FEN, "board": Board(START_FEN), "history": [], "me_white": True}
+    pending_pgn = {"tokens": None}
+
+    # ---- prediction ("ponder"): guess the opponent's reply and pre-compute my answer ----
+    state["predict"] = True
+    state["mistakes"] = 0.15    # chance per move that the engine plays a deliberately weaker move
+    state["aggr"] = True        # attacking style
+    state["qg"] = True          # always open with the Queen's Gambit when playing White
+    ponder = {"thread": None, "pred": None, "result": None}
+    try:
+        eng2 = Engine(exe)
+        for name, value in (("Threads", max(1, cores // 2)), ("Hash", 256), ("Ponder", "false"), ("MultiPV", 4)):
+            try:
+                eng2.set_option(name, value)
+            except Exception:
+                pass
+    except Exception:
+        eng2 = None
+        state["predict"] = False
+        print("  (Prediction is off: could not start a second engine.)")
+
+    def stop_ponder():
+        t = ponder["thread"]
+        while t is not None and t.is_alive() and eng2 is not None:
+            try:
+                eng2.send("stop")
+            except Exception:
+                break
+            t.join(0.05)
+        ponder.update(thread=None, pred=None, result=None)
+
+    def make_prediction(infos, board, best):
+        if not state["predict"] or eng2 is None:
+            return
+        mm = re.search(r" pv (.*)$", infos.get("pv2", ""))
+        if not mm:
+            return
+        pv = mm.group(1).split()
+        if len(pv) < 2 or pv[0] != best:
+            return
+        pm = next((x for x in board.legal() if board.uci(x) == pv[1]), None)
+        if not pm:
+            return
+        san = board.san(pm)
+        base = list(state["history"])
+        ucis = [Board.name(m[0]) + Board.name(m[1]) + (m[2] or "") for m in base] + [pv[1]]
+        ponder.update(pred={"base": base, "move": pm, "san": san}, result=None)
+        print("  Predicted reply: %s   (type the real move. If it matches, my answer is ready instantly. If not, I drop the prediction.)" % san)
+        fen0, mt = state["start_fen"], state["movetime"]
+
+        def work():
+            try:
+                ponder["result"] = eng2.best(fen0, ucis, mt)
+            except Exception:
+                ponder["result"] = None
+        t = threading.Thread(target=work, daemon=True)
+        ponder["thread"] = t
+        t.start()
 
     def rebuild():
         b = Board(state["start_fen"])
@@ -724,19 +940,43 @@ def main():
     def my_turn():
         return state["board"].white == state["me_white"]
 
-    def think_and_play():
+    def think_and_play(pre=None):
         """Engine picks the move for YOUR side and adds it to the game."""
         board = state["board"]
         side = "White" if board.white else "Black"
-        print(f"  Thinking for {side}...", end="", flush=True)
         ucis = [Board.name(m[0]) + Board.name(m[1]) + (m[2] or "") for m in state["history"]]
-        best, infos = eng.best(state["start_fen"], ucis, state["movetime"])
-        print("\r" + " " * 40 + "\r", end="")
+        book = None
+        if (state["qg"] and state["me_white"] and board.white
+                and state["start_fen"] == START_FEN):
+            if len(state["history"]) == 0:
+                book = "d2d4"
+            elif len(state["history"]) == 2 and ucis[0] == "d2d4":
+                book = "c2c4"
+            if book and not any(board.uci(m) == book for m in board.legal()):
+                book = None
+        if book:
+            stop_ponder()
+            best, infos = book, {}
+        elif pre is None:
+            stop_ponder()
+            print(f"  Thinking for {side}...", end="", flush=True)
+            best, infos = eng.best(state["start_fen"], ucis, state["movetime"])
+            print("\r" + " " * 40 + "\r", end="")
+        else:
+            best, infos = pre
+        pick_k = 1
+        slip = None
+        if state["mistakes"] > 0 and not book and random.random() < state["mistakes"]:
+            slip = pick_mistake(board, best, infos)
+        if slip:
+            best, pick_k, loss = slip
+        elif state["aggr"] and not book:
+            best, pick_k = pick_aggressive(board, best, infos)
         bm = next((m for m in board.legal() if board.uci(m) == best), None)
         if not bm:
             print("  Engine said:", best)
             return
-        score = format_score(infos.get(1, ""), board.white)
+        score = "book move (Queen's Gambit)" if book else format_score(infos.get(pick_k, infos.get(1, "")), board.white)
         san = board.san(bm)
         what = board.describe(bm)
         state["history"].append(bm)
@@ -745,22 +985,26 @@ def main():
             print("  (Start of the game - this is your opening move. If you already have moves, just paste them.)")
         print(f"  >>> PLAY: {what}")
         print(f"      notation: {san}   ({best})   eval {score}")
+        if slip:
+            print("      (deliberate mistake: about %.1f pawns worse than my best move)" % (slip[2] / 100.0))
         if not board.legal():
             print("  Game over:", "checkmate!" if board.in_check() else "stalemate.")
         else:
             other = "White" if board.white else "Black"
             print(f"  Now type {other}'s reply.")
+            make_prediction(infos, board, best)
 
-    def after_input():
+    def after_input(pre=None):
         board = state["board"]
         if not board.legal():
             print("  Game over:", "checkmate." if board.in_check() else "stalemate.")
         elif my_turn():
-            think_and_play()
+            think_and_play(pre)
         else:
             print("  Waiting for", "White" if board.white else "Black", "- type their move.")
 
     def pick_side(white):
+        pending_pgn["tokens"] = None
         state.update(start_fen=START_FEN, history=[], me_white=white)
         state["board"] = Board(START_FEN)
         print("You are %s. New game." % ("White" if white else "Black"))
@@ -768,7 +1012,8 @@ def main():
 
     print("\nbestmove.py - type the OPPONENT's moves, I tell you yours.")
     print("Commands: white, black, new, undo (undo 2 = take back 2), fen <fen>, fast / normal / deep, time <seconds>, quit")
-    print("Paste 1 move or many at once. If you played something other than my suggestion, just type your move and then the reply.\n")
+    print("Override: if you played a different move than my suggestion, type   me <your move>   (example: me Nf6)")
+    print("Then type the opponent's reply as normal. Paste 1 move or many at once.\n")
     ans = input("Are you playing White or Black? [W/b]: ").strip().lower()
     threading.Thread(target=_stdin_reader, daemon=True).start()
     pick_side(not ans.startswith("b"))
@@ -789,6 +1034,7 @@ def main():
         # Undo first, rebuild the board, then process the supplied move normally.
         combined_undo = re.match(r"^undo(?:\s+(\d+))?\s+then\s+(.+)$", text, re.I | re.S)
         if combined_undo:
+            pending_pgn["tokens"] = None
             n = int(combined_undo.group(1) or 1)
             if state["history"]:
                 removed = min(n, len(state["history"]))
@@ -816,6 +1062,7 @@ def main():
             pick_side(state["me_white"])
             continue
         if low == "undo" or (low.startswith("undo ") and low.split()[1].isdigit()):
+            pending_pgn["tokens"] = None
             n = int(low.split()[1]) if " " in low else 1
             if state["history"]:
                 for _ in range(min(n, len(state["history"]))):
@@ -827,6 +1074,7 @@ def main():
                 print("  Nothing to undo.")
             continue
         if low.startswith("fen "):
+            pending_pgn["tokens"] = None
             try:
                 fen = text[4:].strip()
                 state["board"] = Board(fen)
@@ -835,6 +1083,62 @@ def main():
                 print("  Bad FEN:", e)
                 continue
             after_input()
+            continue
+        # Override: replace the move the engine just played with the one YOU played.
+        #   me Nf6   |   played Nf6   |   override Nf6
+        ov = re.match(r"^(?:me|i|played|override|mine)\s+(\S+)$", text, re.I)
+        if ov:
+            pending_pgn["tokens"] = None
+            hist = state["history"]
+            if not hist:
+                print("  No move to replace yet. Just type the moves.")
+                continue
+            last_mover_white = not state["board"].white      # side that moved last
+            if last_mover_white != state["me_white"]:
+                print("  My last move was already replaced or you typed the reply. "
+                      "Use 'undo' first, then try again.")
+                continue
+            b = Board(state["start_fen"])
+            for m in hist[:-1]:
+                b.push(m)
+            try:
+                mine = b.parse_san(ov.group(1))
+            except ValueError as e:
+                print("  ", e, "- nothing changed.")
+                continue
+            was = state["board"]
+            state["history"] = hist[:-1] + [mine]
+            rebuild()
+            nb = state["board"]
+            print("  OK, your move instead: %s" % b.describe(mine))
+            print("      notation: %s" % b.san(mine))
+            if not nb.legal():
+                print("  Game over:", "checkmate!" if nb.in_check() else "stalemate.")
+            else:
+                print("  Now type %s's reply." % ("White" if nb.white else "Black"))
+            continue
+        mm_ = re.fullmatch(r"mistakes?\s+(on|off|\d{1,3})", low)
+        if mm_:
+            v = mm_.group(1)
+            state["mistakes"] = 0.15 if v == "on" else 0.0 if v == "off" else min(100, int(v)) / 100.0
+            print("  Deliberate mistakes: %s" % ("OFF" if state["mistakes"] == 0 else "about %d%% of my moves" % round(state["mistakes"] * 100)))
+            continue
+        if low in ("aggr on", "aggr off", "aggressive on", "aggressive off"):
+            state["aggr"] = low.endswith("on")
+            print("  Aggressive style:", "ON" if state["aggr"] else "OFF")
+            continue
+        if low in ("qg on", "qg off", "gambit on", "gambit off"):
+            state["qg"] = low.endswith("on")
+            print("  Queen's Gambit opening (as White):", "ON" if state["qg"] else "OFF")
+            continue
+        if low in ("predict on", "predict off", "predict"):
+            if eng2 is None:
+                print("  Prediction is not available (second engine did not start).")
+                continue
+            state["predict"] = (low != "predict off")
+            if not state["predict"]:
+                stop_ponder()
+            print("  Prediction is", "ON" if state["predict"] else "OFF")
             continue
         if low in ("fast", "normal", "deep"):
             state["movetime"] = {"fast": 500, "normal": 1000, "deep": 10000}[low]
@@ -853,40 +1157,95 @@ def main():
             continue
 
         # A complete PGN-style paste beginning at move 1 is replayed from
-        # the initial position. Lookahead can resolve missing piece icons.
+        # the initial position. If a move is ambiguous, retain the remainder
+        # and resume it after the user clarifies that move.
         is_full_game_paste = bool(re.match(r"^\s*1\s*\.", text))
         if is_full_game_paste:
+            pending_pgn["tokens"] = None
             try:
                 replayed, ambiguity = parse_numbered_game(Board(START_FEN), toks)
             except ValueError as e:
                 print("  Could not read full game:", e)
                 continue
+            expanded = []
+            for token in toks:
+                glued = split_glued(token)
+                expanded.extend(glued if glued else [token])
             state["start_fen"] = START_FEN
             state["history"] = replayed
             rebuild()
             print("  Read %d move(s) from the pasted game." % len(replayed))
             if ambiguity:
-                print("  Stopped safely: %s. Type the full move (for example, Bf6) to continue." % ambiguity)
+                # The first unresolved token and every token after it remain queued.
+                pending_pgn["tokens"] = expanded[len(replayed):]
+                print("  Stopped safely: %s. Enter the exact move that was played; the rest of the pasted game will then resume." % ambiguity)
                 continue
             after_input()
             continue
 
-        hints = []
+        # Resolve a queued ambiguous PGN move, then replay the saved remainder.
+        # Work on a copy so a bad clarification never corrupts the live game.
+        if pending_pgn["tokens"]:
+            queued = pending_pgn["tokens"]
+            b2 = state["board"].copy()
+            added = []
+            try:
+                clarified = b2.parse_san(text)
+                expected = queued[0]
+                # Require the clarification to be a legal interpretation of the
+                # exact pending token, rather than accepting an unrelated move.
+                candidates = b2.parse_san_candidates(expected) + ambiguous_moves(b2, expected)
+                if clarified not in candidates:
+                    raise ValueError("please clarify '%s' using one of: %s" %
+                                     (expected, ", ".join(b2.san(m) for m in candidates)))
+                added.append(clarified)
+                b2.push(clarified)
+                remaining = queued[1:]
+                while remaining:
+                    token = remaining[0]
+                    if ambiguous_moves(b2, token):
+                        break
+                    try:
+                        move = b2.parse_san(token)
+                    except ValueError as e:
+                        # Pause again at the next ambiguous/unreadable token.
+                        if b2.parse_san_candidates(token):
+                            break
+                        raise ValueError("move '%s': %s" % (token, e))
+                    added.append(move)
+                    b2.push(move)
+                    remaining = remaining[1:]
+            except ValueError as e:
+                print("  Could not resume pasted game:", e)
+                continue
+
+            state["board"] = b2
+            state["history"].extend(added)
+            pending_pgn["tokens"] = remaining if remaining else None
+            if remaining:
+                token = remaining[0]
+                opts = [b2.san(m) for m in (ambiguous_moves(b2, token) or b2.parse_san_candidates(token))]
+                print("  Resumed pasted game through %d additional move(s)." % len(added))
+                print("  Stopped safely: move '%s' is ambiguous (%s). Enter the exact move that was played to continue." %
+                      (token, ", ".join(opts)))
+            else:
+                print("  Finished replaying the pasted game (%d total plies)." % len(state["history"]))
+                after_input()
+            continue
+
+        class Ambiguous(Exception):
+            def __init__(self, index, token, opts):
+                self.index, self.token, self.opts = index, token, opts
 
         def run(b, toks_):
             added = []
-            hints.clear()
-            for t in toks_:
-                if re.fullmatch(r"[a-h][1-8]", t):
-                    dest = b._sqi(t)
-                    alts = [x for x in b.legal() if x[1] == dest and b.sq[x[0]].upper() != "P"]
-                    if alts and any(x[1] == dest and b.sq[x[0]].upper() == "P" for x in b.legal()):
-                        pc = b.sq[alts[0][0]].upper()
-                        nm = {"N": "Knight", "B": "Bishop", "R": "Rook", "Q": "Queen", "K": "King"}[pc]
-                        hints.append((t, nm, pc))
+            for i, t in enumerate(toks_):
+                amb = ambiguous_moves(b, t)
+                if amb:
+                    raise Ambiguous(i, t, [b.san(m).rstrip("+#") for m in amb])
                 moves = None
                 pieces = split_glued(t)
-                if pieces:                 
+                if pieces:
                     bb = b.copy()
                     try:
                         moves = []
@@ -907,6 +1266,25 @@ def main():
         b2 = state["board"].copy()
         try:
             added = run(b2, toks)
+        except Ambiguous as a:
+            # Keep the moves before the unclear one, queue the rest, and ASK.
+            done = []
+            bt = state["board"].copy()
+            for t_ in toks[:a.index]:
+                try:
+                    pieces = split_glued(t_) or [t_]
+                    for p_ in pieces:
+                        m_ = bt.parse_san(p_)
+                        done.append(m_)
+                        bt.push(m_)
+                except ValueError:
+                    pass
+            state["board"] = bt
+            state["history"] = hist + done
+            pending_pgn["tokens"] = toks[a.index:]
+            print("  STOP: '%s' is unclear. It could be: %s" % (a.token, "  or  ".join(a.opts)))
+            print("  Type the exact move that was played (example: %s). The rest of your paste will continue after that." % a.opts[-1])
+            continue
         except ValueError as e:
             # Do not search older positions or silently rewrite game history.
             # An invalid move leaves the current board and history untouched.
@@ -920,10 +1298,25 @@ def main():
         state["board"] = b2
         state["history"] = hist + added
 
-        for t, nm, pc in hints:
-            print("  (I read '%s' as a pawn move. If it was the %s, type:  undo 2  then  %s%s)" % (t, nm, pc, t))
-        after_input()
+        pre = None
+        pr = ponder["pred"]
+        if pr is not None:
+            if len(added) == 1 and hist == pr["base"] and added[0] == pr["move"] and ponder["thread"] is not None:
+                ponder["thread"].join()
+                pre = ponder["result"]
+                if pre:
+                    print("  [OK] Predicted correctly (%s). Reply was already prepared." % pr["san"])
+            elif hist == pr["base"]:
+                print("  [X] Prediction (%s) was wrong. Dropped, thinking normally." % pr["san"])
+            if pre is None:
+                stop_ponder()
+            else:
+                ponder.update(thread=None, pred=None, result=None)
+        after_input(pre)
 
+    stop_ponder()
+    if eng2 is not None:
+        eng2.close()
     eng.close()
     return 0
 
